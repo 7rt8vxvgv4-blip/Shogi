@@ -1,0 +1,240 @@
+name: build-nagisa-web
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 4.0.9
+      - name: build
+        run: |
+          set -e
+          curl -L --fail -o src.tar.gz https://github.com/keinoda/YaneuraOu/releases/download/nagisa-v4/NAGISA_V4-source-20261030-tournament.tar.gz
+          echo "95afa6795c1c2531e2963b5ef7ec805edba0c8a458afbc4e30ff28e3c1fb55d9  src.tar.gz" | sha256sum -c
+          tar -xzf src.tar.gz
+          mkdir -p site
+          cat > build.sh <<'__END__'
+          # usage: build.sh <NAGISA_V4 dir> <outdir>
+          set -e
+          S=$1/source; O=$(realpath -m $2); mkdir -p $O obj; B=$PWD/obj
+          A=SFNN_halfkahm2_2304_15_64_progress8
+          python3 $S/eval/nnue/architectures/nnue_arch_gen.py $A $S/eval/nnue/architectures >/dev/null
+          sed -i 's/"USI_Hash", Option(1024,/"USI_Hash", Option(64,/' $S/engine/yaneuraou-engine/yaneuraou-search.cpp
+          # progress.bin も仮想FSから読む
+          sed -i 's|Path::Combine(Directory::GetBinaryFolder(), eval_dir), "progress.bin"|eval_dir, "progress.bin"|' $S/eval/nnue/evaluate_nnue.cpp
+          F="-std=c++17 -O3 -ffast-math -fno-exceptions -fno-rtti -w -pthread -msimd128 -msse4.2 -DNDEBUG -D_LINUX -DUNICODE -DNO_EXCEPTIONS -DYANEURAOU_ENGINE_NNUE -DFOR_TOURNAMENT -DSFNNwoPSQT -DHASH_KEY_BITS=128 -DTT_CLUSTER_SIZE=4 -DUSE_LAZY_EVALUATE -DUSE_FINNY_TABLES -DUSE_FINNY_RESET -DUSE_SSE42 -DIS_64BIT -DNNUE_EMBEDDING_OFF -DYANEURAOU_ENGINE_SFNN_halfkahm2_2304_15_64_progress8 -DENGINE_NAME_FROM_MAKEFILE=NAGISA_V4_Web -DTARGET_CPU=\"WASM\" -DNNUE_ARCHITECTURE_HEADER=\"architectures/$A.h\""
+          cd $S
+          FILES="main types bitboard misc movegen position usi usioption thread tt movepick timeman memory engine search score benchmark tune book/book book/apery_book book/policybook book/makebook book/makebook2025 extra/bitop extra/long_effect extra/sfen_packer mate/mate mate/mate1ply_without_effect mate/mate1ply_with_effect mate/mate_solver eval/evaluate_bona_piece eval/evaluate eval/evaluate_io eval/evaluate_mir_inv_tools eval/material/evaluate_material eval/nnue/evaluate_nnue eval/nnue/nnue_test_command $(ls eval/nnue/features/*.cpp | sed 's/\.cpp$//') engine/yaneuraou-engine/yaneuraou-search testcmd/unit_test testcmd/mate_test_cmd testcmd/normal_test_cmd"
+          for f in $FILES; do echo $f; done | xargs -P $(nproc) -I{} sh -c "em++ $(echo "$F" | sed 's/\\/\\\\\\/g;s/"/\\"/g') -c {}.cpp -o $B/\$(echo {} | tr / _).o"
+          em++ -O3 -pthread -msimd128 $B/*.o -o $O/engine.js --pre-js wasm_pre.js -sINITIAL_MEMORY=256MB -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=1280MB -sSTACK_SIZE=2MB -sDEFAULT_PTHREAD_STACK_SIZE=2MB -sPTHREAD_POOL_SIZE=8 -sFORCE_FILESYSTEM -sEXPORTED_RUNTIME_METHODS=ccall,FS $EXTRA
+          __END__
+          cat > site.sh <<'__END__'
+          # usage: site.sh <NAGISA_V4 dir> <site dir>
+          set -e
+          cp $1/eval/progress.bin $1/LICENSE $2/
+          split -b 48m -d $1/eval/nn.bin $2/nn.part
+          (cd $2 && python3 -c "import glob,json,os;p=sorted(glob.glob('nn.part*'));json.dump({'parts':p,'size':sum(map(os.path.getsize,p))},open('parts.json','w'))")
+          __END__
+          cat > site/index.html <<'__END__'
+          <!doctype html><html lang="ja"><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+          <meta name="apple-mobile-web-app-capable" content="yes"><title>NAGISA将棋</title>
+          <style>
+          body{margin:0 auto;max-width:430px;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom);font-family:"Hiragino Mincho ProN",serif;background:#1f2a2e;color:#eee;text-align:center}
+          #board{display:grid;grid-template-columns:repeat(9,1fr);gap:1px;background:#000;border:1px solid #000}
+          #board button{aspect-ratio:11/12;border:0;padding:0;background:#e8c580;color:#000;font-family:inherit;font-weight:600;font-size:24px;margin:0;border-radius:0;touch-action:manipulation}
+          #board .gote{transform:rotate(180deg)}#board .pro{color:#b00}#board .sel,.hand .sel{background:#ffec5c}
+          .hand{min-height:38px}button,select{font-size:15px;padding:7px 10px;margin:3px;border-radius:6px;border:0;background:#dde;color:#000}
+          svg{width:100%;height:70px;background:#152024}#info{font-size:12px;min-height:34px;word-break:break-all}a{color:#9cf}
+          </style>
+          <p id="status">起動中…</p><div class="hand" id="top"></div><div id="board"></div><div class="hand" id="bottom"></div>
+          <div id="info"></div><svg id="graph" viewBox="0 0 100 70" preserveAspectRatio="none"></svg>
+          <div><button id="undo">待った</button><button id="hint">検討</button><button id="new">新規</button><button id="flip">先後交代</button></div>
+          <div><select id="sec"><option value="1">1秒</option><option value="3" selected>3秒</option><option value="10">10秒</option><option value="30">30秒</option></select><button id="copy">棋譜コピー</button><button id="paste">読み込み</button></div>
+          <p><small>エンジン: NAGISA V4 / やねうら王 (GPLv3) <a href="source.html">ソース</a></small></p>
+          <script>
+          const $ = id => document.getElementById(id);
+          const NAMES = {P:'歩',L:'香',N:'桂',S:'銀',G:'金',B:'角',R:'飛',K:'玉','+P':'と','+L':'杏','+N':'圭','+S':'全','+B':'馬','+R':'龍'};
+          let saved = {}; try { saved = JSON.parse(localStorage.getItem('game')) || {}; } catch {}
+          let moves = saved.moves || [], human = saved.human || 0, evals = saved.evals || [];
+          let legal = [], sel = '', state = 'load', restart = false, hinting = false;
+          const index = s => (s.charCodeAt(1) - 97) * 9 + 9 - +s[0];
+          const square = i => (9 - i % 9) + String.fromCharCode(97 + (i / 9 | 0));
+          function position() {
+            const b = [], h = [{}, {}];
+            for (const c of 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL') {
+              if (c === '/') continue;
+              if (+c) for (let i = 0; i < +c; i++) b.push(''); else b.push(c);
+            }
+            moves.forEach((m, n) => {
+              const s = n % 2, to = index(m.slice(2, 4));
+              if (m[1] === '*') { h[s][m[0]]--; b[to] = s ? m[0].toLowerCase() : m[0]; return; }
+              const from = index(m.slice(0, 2));
+              if (b[to]) { const k = b[to].replace('+', '').toUpperCase(); h[s][k] = (h[s][k] || 0) + 1; }
+              b[to] = (m[4] || '') + b[from]; b[from] = '';
+            });
+            return { b, h };
+          }
+          function button(text, cls, click) {
+            const e = document.createElement('button');
+            e.textContent = text; e.className = cls; e.onclick = click; return e;
+          }
+          function draw() {
+            const { b, h } = position(), side = moves.length % 2;
+            $('board').replaceChildren(...b.map((_, n) => {
+              const i = human ? 80 - n : n, p = b[i], sq = square(i);
+              const gote = p !== p.toUpperCase();
+              const cls = [p && gote !== !!human ? 'gote' : '', p[0] === '+' ? 'pro' : '', sel === sq ? 'sel' : ''].join(' ');
+              return button(NAMES[p.toUpperCase()] || '', cls, () => tap(sq, p && +gote === side));
+            }));
+            for (const [id, s] of [['top', 1 - human], ['bottom', human]]) {
+              $(id).replaceChildren(s ? '☖' : '☗', ...[...'RBGSNLP'].filter(k => h[s][k] > 0).map(k =>
+                button(NAMES[k] + h[s][k], sel === k + '*' && s === side ? 'sel' : '', () => { if (s === side) { sel = k + '*'; draw(); } })));
+            }
+            const pts = evals.slice(0, moves.length + 1).map((v, i) => v == null ? null : `${i * 100 / Math.max(40, moves.length)},${35 - Math.max(-2000, Math.min(2000, v)) * 33 / 2000}`).filter(Boolean);
+            $('graph').innerHTML = `<path d="M0 35H100" stroke="#567" vector-effect="non-scaling-stroke"/><polyline points="${pts.join(' ')}" fill="none" stroke="#fc6" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
+          }
+          const send = c => Module.postMessage(c);
+          const status = t => $('status').textContent = t;
+          function save() { try { localStorage.setItem('game', JSON.stringify({ moves, human, evals })); } catch {} }
+          function refresh() {
+            save(); state = 'list'; legal = []; draw();
+            send('position startpos' + (moves.length ? ' moves ' + moves.join(' ') : '')); send('moves');
+          }
+          function think(hint) {
+            state = 'think'; hinting = hint; status('考えています…');
+            send('go byoyomi ' + $('sec').value * 1000);
+          }
+          function change(edit) {
+            if (state === "load" || state === "list") return;
+            edit(); sel = ''; $('info').textContent = '';
+            if (state === 'think') { restart = true; send('stop'); draw(); }
+
+            else refresh();
+          }
+          function tap(sq, own) {
+            if (state !== 'idle') return;
+            const found = legal.filter(m => m === sel + sq || m === sel + sq + '+');
+            if (sel && found.length) {
+              const m = found.length > 1 ? found[confirm('成りますか？') ? found.findIndex(x => x.endsWith('+')) : found.findIndex(x => !x.endsWith('+'))] : found[0];
+              change(() => { moves.push(m); evals.length = moves.length; });
+            } else { sel = own ? sq : ''; draw(); }
+          }
+          function receive(line) {
+            const w = line.trim().split(' ');
+            if (line === 'readyok') {
+              try { Module.FS.unlink('/eval/nn.bin'); } catch {}
+              send('usinewgame'); refresh();
+            } else if (w[0] === 'info') {
+              const s = w.indexOf('score');
+              if (s < 0 || restart) return;
+              const mate = w[s + 1] === 'mate', side = moves.length % 2 ? -1 : 1;
+              const v = (mate ? (w[s + 2][0] === '-' ? -30000 : 30000) : +w[s + 2]) * side;
+              evals[moves.length] = v;
+              const pv = w.indexOf('pv');
+              $('info').textContent = (mate ? (v > 0 ? '先手' : '後手') + '勝ちの詰みあり' : '評価値 ' + v + '(先手視点)') + ' ' + (pv < 0 ? '' : w.slice(pv + 1, pv + 7).join(' '));
+            } else if (w[0] === 'bestmove') {
+              state = 'idle';
+              if (restart) { restart = false; refresh(); }
+              else if (hinting) status('候補手: ' + w[1]);
+              else if (w[1] === 'resign') status('エンジンが投了しました');
+              else if (w[1] === 'win') status('エンジンの入玉宣言勝ちです');
+              else { moves.push(w[1]); evals.length = moves.length; refresh(); }
+            } else if (state === 'list' && (!line || /^([1-9][a-i]|[A-Z]\*)/.test(line))) {
+              legal = line.trim() ? w : []; state = 'idle'; draw();
+              if (!legal.length) status('詰み。' + (moves.length % 2 ? '先手' : '後手') + 'の勝ちです');
+              else if (moves.length % 2 !== human) think(false);
+              else status('あなたの番です');
+            }
+          }
+          $('undo').onclick = () => change(() => { moves.splice(-Math.min(moves.length, moves.length % 2 === human ? 2 : 1) || moves.length); evals.length = moves.length + 1; });
+          $('new').onclick = () => confirm('新しい対局を始めますか？') && change(() => { moves = []; evals = []; });
+          $('flip').onclick = () => change(() => human = 1 - human);
+          $('hint').onclick = () => state === 'idle' && legal.length && think(true);
+          $('copy').onclick = () => navigator.clipboard.writeText('position startpos moves ' + moves.join(' '));
+          $('paste').onclick = () => {
+            const list = (prompt('USI形式の棋譜を貼り付け') || '').split(/\s+/).filter(x => /^([1-9][a-i]|[PLNSGBR]\*)[1-9][a-i]\+?$/.test(x));
+            if (!list.length) return;
+            const old = moves;
+            change(() => { moves = list; evals = []; try { position(); } catch { moves = old; } });
+          };
+          draw();
+
+          async function loadEval() {
+            const cache = await caches.open('eval-v1').catch(() => null);
+            async function get(url) {
+              let r = cache && await cache.match(url);
+              if (!r) {
+                r = await fetch(url);
+                if (!r.ok) throw new Error(url + ' ' + r.status);
+                if (cache) await cache.put(url, r.clone()).catch(() => {});
+              }
+              return new Uint8Array(await r.arrayBuffer());
+            }
+            const info = await (await fetch('parts.json')).json();
+            const nn = new Uint8Array(info.size);
+            let offset = 0;
+            for (const [i, name] of info.parts.entries()) {
+              status(`評価関数を読み込み中 ${i + 1}/${info.parts.length}`);
+              const part = await get(name); nn.set(part, offset); offset += part.length;
+            }
+            Module.FS.mkdir('/eval');
+            Module.FS.writeFile('/eval/nn.bin', nn, { canOwn: true });
+            Module.FS.writeFile('/eval/progress.bin', await get('progress.bin'));
+          }
+          var Module = {
+            onAbort: () => status('メモリ不足などで停止しました。他のアプリやタブを閉じて開き直してください。'),
+            onRuntimeInitialized() {
+              loadEval().then(() => {
+                status('エンジンを準備中…');
+                Module.addMessageListener(receive);
+                ['usi', 'setoption name EvalDir value /eval', 'setoption name EvalFile value nn.bin', 'setoption name USI_Hash value 64',
+                 'setoption name Threads value 4', 'setoption name NetworkDelay value 0', 'setoption name NetworkDelay2 value 100', 'isready'].forEach(send);
+              }).catch(e => status('読み込みに失敗しました: ' + e.message));
+            }
+          };
+          (async () => {
+            if (!crossOriginIsolated) {
+              if (!navigator.serviceWorker) return status('このブラウザでは動きません(プライベートブラウズを解除してください)');
+              await navigator.serviceWorker.register('sw.js');
+              await navigator.serviceWorker.ready;
+              if (!sessionStorage.getItem('reloaded')) { sessionStorage.setItem('reloaded', 1); location.reload(); }
+              else status('ページを再読み込みしてください');
+              return;
+            }
+            const s = document.createElement('script'); s.src = 'engine.js'; document.body.append(s);
+          })();
+          </script></html>
+          __END__
+          cat > site/sw.js <<'__END__'
+          // GitHub Pagesで複数スレッドを使うためのヘッダーを付ける
+          self.addEventListener('install', () => self.skipWaiting());
+          self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+          self.addEventListener('fetch', e => e.respondWith(fetch(e.request).then(r => {
+            const h = new Headers(r.headers);
+            h.set('Cross-Origin-Opener-Policy', 'same-origin');
+            h.set('Cross-Origin-Embedder-Policy', 'require-corp');
+            return new Response(r.body, { status: r.status, statusText: r.statusText, headers: h });
+          })));
+          __END__
+          cat > site/source.html <<'__END__'
+          <meta charset="utf-8"><p>GPLv3。<a href="LICENSE">ライセンス</a> / <a href="https://github.com/keinoda/YaneuraOu/releases/tag/nagisa-v4">元のソース</a> / 変更内容と画面のソースは、このサイトを公開しているリポジトリの .github/workflows/build.yml にあります。</p>
+          __END__
+          bash build.sh NAGISA_V4 site
+          bash site.sh NAGISA_V4 site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: pages
+        uses: actions/deploy-pages@v4
